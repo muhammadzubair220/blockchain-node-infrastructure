@@ -1,0 +1,286 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  # Code Quality and Testing
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: [3.11]
+        service: [api-gateway, node-orchestrator, config-service, infrastructure-engine]
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Python ${{ matrix.python-version }}
+      uses: actions/setup-python@v4
+      with:
+        python-version: ${{ matrix.python-version }}
+
+    - name: Cache pip dependencies
+      uses: actions/cache@v3
+      with:
+        path: ~/.cache/pip
+        key: ${{ runner.os }}-pip-${{ hashFiles('src/${{ matrix.service }}/requirements.txt') }}
+        restore-keys: |
+          ${{ runner.os }}-pip-
+
+    - name: Install dependencies
+      run: |
+        cd src/${{ matrix.service }}
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+
+    - name: Lint with flake8
+      run: |
+        cd src/${{ matrix.service }}
+        flake8 . --count --select=E9,F63,F7,F82 --show-source --statistics
+        flake8 . --count --exit-zero --max-complexity=10 --max-line-length=127 --statistics
+
+    - name: Format check with black
+      run: |
+        cd src/${{ matrix.service }}
+        black --check .
+
+    - name: Type check with mypy
+      run: |
+        cd src/${{ matrix.service }}
+        mypy .
+
+    - name: Test with pytest
+      run: |
+        cd src/${{ matrix.service }}
+        pytest tests/ -v --cov=. --cov-report=xml
+
+    - name: Upload coverage to Codecov
+      uses: codecov/codecov-action@v3
+      with:
+        file: src/${{ matrix.service }}/coverage.xml
+        flags: ${{ matrix.service }}
+        name: codecov-${{ matrix.service }}
+
+  # Security Scanning
+  security:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Run Trivy vulnerability scanner
+      uses: aquasecurity/trivy-action@master
+      with:
+        scan-type: 'fs'
+        scan-ref: '.'
+        format: 'sarif'
+        output: 'trivy-results.sarif'
+
+    - name: Upload Trivy scan results to GitHub Security tab
+      uses: github/codeql-action/upload-sarif@v2
+      with:
+        sarif_file: 'trivy-results.sarif'
+
+    - name: Run Bandit security linter
+      run: |
+        pip install bandit
+        bandit -r src/ -f json -o bandit-report.json
+
+  # Infrastructure Validation
+  terraform:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Setup Terraform
+      uses: hashicorp/setup-terraform@v2
+      with:
+        terraform_version: 1.5.0
+
+    - name: Terraform Format Check
+      run: |
+        cd infrastructure/terraform
+        terraform fmt -check -recursive
+
+    - name: Terraform Init
+      run: |
+        cd infrastructure/terraform/modules/aws
+        terraform init
+
+    - name: Terraform Validate
+      run: |
+        cd infrastructure/terraform/modules/aws
+        terraform validate
+
+    - name: Terraform Plan
+      run: |
+        cd infrastructure/terraform/modules/aws
+        terraform plan -out=tfplan
+
+    - name: Upload Terraform Plan
+      uses: actions/upload-artifact@v3
+      with:
+        name: terraform-plan
+        path: infrastructure/terraform/modules/aws/tfplan
+
+  # Docker Build and Push
+  build:
+    needs: [test, security]
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        service: [api-gateway, node-orchestrator, config-service, infrastructure-engine]
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Set up Docker Buildx
+      uses: docker/setup-buildx-action@v3
+
+    - name: Log in to Container Registry
+      uses: docker/login-action@v3
+      with:
+        registry: ${{ env.REGISTRY }}
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+
+    - name: Extract metadata
+      id: meta
+      uses: docker/metadata-action@v5
+      with:
+        images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}/${{ matrix.service }}
+        tags: |
+          type=ref,event=branch
+          type=ref,event=pr
+          type=sha,prefix={{branch}}-
+          type=raw,value=latest,enable={{is_default_branch}}
+
+    - name: Build and push Docker image
+      uses: docker/build-push-action@v5
+      with:
+        context: src/${{ matrix.service }}
+        push: true
+        tags: ${{ steps.meta.outputs.tags }}
+        labels: ${{ steps.meta.outputs.labels }}
+        cache-from: type=gha
+        cache-to: type=gha,mode=max
+
+  # Kubernetes Deployment (Development)
+  deploy-dev:
+    needs: [build, terraform]
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/develop'
+    environment: development
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        aws-region: us-west-2
+
+    - name: Update kubeconfig
+      run: |
+        aws eks update-kubeconfig --region us-west-2 --name blockchain-infra-dev-cluster
+
+    - name: Deploy to Kubernetes
+      run: |
+        kubectl apply -k k8s/overlays/development/
+        kubectl rollout status deployment/api-gateway -n blockchain-infra
+        kubectl rollout status deployment/node-orchestrator -n blockchain-infra
+        kubectl rollout status deployment/config-service -n blockchain-infra
+        kubectl rollout status deployment/infrastructure-engine -n blockchain-infra
+
+    - name: Run health checks
+      run: |
+        kubectl wait --for=condition=ready pod -l app=api-gateway -n blockchain-infra --timeout=300s
+        kubectl wait --for=condition=ready pod -l app=node-orchestrator -n blockchain-infra --timeout=300s
+
+  # Production Deployment
+  deploy-prod:
+    needs: [build, terraform]
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    environment: production
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Configure AWS credentials
+      uses: aws-actions/configure-aws-credentials@v4
+      with:
+        aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID_PROD }}
+        aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY_PROD }}
+        aws-region: us-west-2
+
+    - name: Update kubeconfig
+      run: |
+        aws eks update-kubeconfig --region us-west-2 --name blockchain-infra-prod-cluster
+
+    - name: Deploy to Production
+      run: |
+        kubectl apply -k k8s/overlays/production/
+        kubectl rollout status deployment/api-gateway -n blockchain-infra
+        kubectl rollout status deployment/node-orchestrator -n blockchain-infra
+        kubectl rollout status deployment/config-service -n blockchain-infra
+        kubectl rollout status deployment/infrastructure-engine -n blockchain-infra
+
+    - name: Run production health checks
+      run: |
+        kubectl wait --for=condition=ready pod -l app=api-gateway -n blockchain-infra --timeout=300s
+        kubectl wait --for=condition=ready pod -l app=node-orchestrator -n blockchain-infra --timeout=300s
+
+    - name: Run smoke tests
+      run: |
+        make test-production
+
+  # Performance Testing
+  performance:
+    needs: [deploy-dev]
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/develop'
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install k6
+      run: |
+        sudo apt-key adv --keyserver hkp://keyserver.ubuntu.com:80 --recv-keys C5AD17C747E3415A3642D57D77C6C491D6AC1D69
+        echo "deb https://dl.k6.io/deb stable main" | sudo tee /etc/apt/sources.list.d/k6.list
+        sudo apt-get update
+        sudo apt-get install k6
+
+    - name: Run load tests
+      run: |
+        k6 run tests/performance/load-test.js
+
+    - name: Upload performance results
+      uses: actions/upload-artifact@v3
+      with:
+        name: performance-results
+        path: performance-results.json
+
+  # Notification
+  notify:
+    needs: [deploy-prod, deploy-dev]
+    runs-on: ubuntu-latest
+    if: always()
+
+    steps:
+    - name: Notify Slack
+      uses: 8398a7/action-slack@v3
+      with:
+        status: ${{ job.status }}
+        channel: '#blockchain-infra'
+        webhook_url: ${{ secrets.SLACK_WEBHOOK }}
+      if: always()
